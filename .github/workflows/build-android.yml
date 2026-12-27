@@ -1,0 +1,210 @@
+name: Build Android APK & GitHub Release
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      server_url:
+        description: 'Optional live HTTPS server URL (e.g. https://your-app.run.app). Leave empty to bundle dist/.'
+        required: false
+        default: ''
+      version_name:
+        description: 'Android Version Name (e.g. 2.0.0)'
+        required: false
+        default: '2.0.0'
+      version_code:
+        description: 'Android Version Code (increment for every Play Store release)'
+        required: false
+        default: '2'
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    name: Build Debug APK, Signed Release APK & Play Store AAB
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Accept Android SDK Licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses || true
+
+      - name: Install dependencies & build web bundle
+        run: |
+          npm install || npm install --legacy-peer-deps
+          npm run build
+
+      - name: Install Capacitor Android tooling (CI only)
+        run: |
+          npm install --no-save --legacy-peer-deps @capacitor/core@7 @capacitor/cli@7 @capacitor/android@7
+          npm install --no-save --legacy-peer-deps @capacitor/assets@3 || true
+
+      - name: Generate Capacitor config & Android project
+        env:
+          INPUT_SERVER_URL: ${{ inputs.server_url }}
+          VAR_SERVER_URL: ${{ vars.APP_SERVER_URL }}
+          APP_VERSION_NAME: ${{ inputs.version_name || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || '2.0.0' }}
+          APP_VERSION_CODE: ${{ inputs.version_code || '2' }}
+        run: |
+          node <<'EOF'
+          const fs = require('fs');
+          const serverUrl = (process.env.INPUT_SERVER_URL || process.env.VAR_SERVER_URL || '').trim();
+          const config = {
+            appId: 'com.faijhelp.ai',
+            appName: 'FAIJ HELP AI',
+            webDir: 'dist',
+            android: { allowMixedContent: false },
+          };
+          if (serverUrl) {
+            config.server = { url: serverUrl, cleartext: false };
+          }
+          fs.writeFileSync('capacitor.config.json', JSON.stringify(config, null, 2));
+          EOF
+
+          npx cap add android
+
+          node <<'EOF'
+          const fs = require('fs');
+          const manifestPath = 'android/app/src/main/AndroidManifest.xml';
+          let manifest = fs.readFileSync(manifestPath, 'utf8');
+          const perms = [
+            'android.permission.INTERNET',
+            'android.permission.RECORD_AUDIO',
+            'android.permission.CAMERA',
+            'android.permission.MODIFY_AUDIO_SETTINGS',
+          ];
+          const additions = perms
+            .filter((p) => !manifest.includes(p))
+            .map((p) => `    <uses-permission android:name="${p}" />`)
+            .join('\n');
+          if (additions) {
+            manifest = manifest.replace('<application', `${additions}\n\n    <application`);
+            fs.writeFileSync(manifestPath, manifest);
+          }
+
+          const gradlePath = 'android/app/build.gradle';
+          let gradle = fs.readFileSync(gradlePath, 'utf8');
+          const vCode = parseInt(process.env.APP_VERSION_CODE || '2', 10) || 2;
+          const vName = (process.env.APP_VERSION_NAME || '2.0.0').replace(/^v/, '').replace(/"/g, '');
+          gradle = gradle.replace(/versionCode\s+\d+/, `versionCode ${vCode}`);
+          gradle = gradle.replace(/versionName\s+"[^"]*"/, `versionName "${vName}"`);
+          fs.writeFileSync(gradlePath, gradle);
+          EOF
+
+          if [ -f public/pwa-512x512.png ]; then
+            mkdir -p assets
+            cp public/pwa-512x512.png assets/logo.png
+            cp public/pwa-512x512.png assets/icon-only.png
+            cp public/pwa-512x512.png assets/icon-foreground.png
+            cp public/pwa-512x512.png assets/splash.png
+            cp public/pwa-512x512.png assets/splash-dark.png
+            npx @capacitor/assets generate --android --iconBackgroundColor '#0B1210' --splashBackgroundColor '#0B1210' || true
+          fi
+
+          npx cap sync android
+
+      - name: Prepare Release Keystore
+        id: keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          SECRET_STORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          SECRET_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          SECRET_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+        run: |
+          KEYSTORE_PATH="$RUNNER_TEMP/release.keystore"
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 --decode > "$KEYSTORE_PATH"
+            echo "store_pass=$SECRET_STORE_PASS" >> "$GITHUB_OUTPUT"
+            echo "key_alias=$SECRET_KEY_ALIAS" >> "$GITHUB_OUTPUT"
+            echo "key_pass=$SECRET_KEY_PASS" >> "$GITHUB_OUTPUT"
+          else
+            RAND_PASS="$(openssl rand -hex 16)"
+            echo "::add-mask::$RAND_PASS"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_PATH" \
+              -storetype PKCS12 \
+              -alias faijhelpai \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass "$RAND_PASS" \
+              -keypass "$RAND_PASS" \
+              -dname "CN=FAIJ HELP AI, OU=Mobile, O=FAIJ HELP AI, L=Delhi, ST=DL, C=IN"
+            echo "store_pass=$RAND_PASS" >> "$GITHUB_OUTPUT"
+            echo "key_alias=faijhelpai" >> "$GITHUB_OUTPUT"
+            echo "key_pass=$RAND_PASS" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build Debug APK, Signed Release APK & Play Store AAB
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug assembleRelease bundleRelease \
+            -Pandroid.injected.signing.store.file="$RUNNER_TEMP/release.keystore" \
+            -Pandroid.injected.signing.store.password="${{ steps.keystore.outputs.store_pass }}" \
+            -Pandroid.injected.signing.key.alias="${{ steps.keystore.outputs.key_alias }}" \
+            -Pandroid.injected.signing.key.password="${{ steps.keystore.outputs.key_pass }}"
+
+      - name: Verify APKs & Collect Output Files
+        run: |
+          mkdir -p release-outputs
+          DEBUG_APK=$(find android/app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+          RELEASE_APK=$(find android/app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          RELEASE_AAB=$(find android/app/build/outputs/bundle/release -name "*.aab" | head -n 1)
+
+          test -n "$DEBUG_APK" && test -f "$DEBUG_APK"
+          test -n "$RELEASE_APK" && test -f "$RELEASE_APK"
+          test -n "$RELEASE_AAB" && test -f "$RELEASE_AAB"
+
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name "apksigner" | sort -V | tail -n 1)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify "$RELEASE_APK"
+          fi
+
+          cp "$DEBUG_APK" release-outputs/FAIJ-HELP-AI-debug.apk
+          cp "$RELEASE_APK" release-outputs/FAIJ-HELP-AI-release.apk
+          cp "$RELEASE_AAB" release-outputs/FAIJ-HELP-AI-release.aab
+          ls -lh release-outputs/
+
+      - name: Upload APK & Play Store AAB Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FAIJ-HELP-AI-Android-APK
+          path: release-outputs/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release (on v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        continue-on-error: true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: FAIJ HELP AI ${{ github.ref_name }}
+          generate_release_notes: true
+          files: |
+            release-outputs/FAIJ-HELP-AI-debug.apk
+            release-outputs/FAIJ-HELP-AI-release.apk
+            release-outputs/FAIJ-HELP-AI-release.aab
